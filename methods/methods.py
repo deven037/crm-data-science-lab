@@ -283,3 +283,265 @@ def category_distribution_table(df, column):
         "columns": ["Category", "Count", "Percentage of rows"],
         "rows": rows,
     }
+
+# ---------------------------------------------------------------------------
+# Chart helpers: each returns one item for the report's "charts" list, in the
+# shape the CRM's Data Studio draws (bar, column, line, area, pie, donut,
+# scatter, histogram, box, image). They check the input first and raise
+# ChartError with a clear message instead of sending a broken chart.
+# ---------------------------------------------------------------------------
+
+CHART_FORMATS = ("number", "money", "percent")
+MAX_LABELS = 60
+MAX_SERIES = 8
+MAX_POINTS = 2000
+MAX_OUTLIERS = 50
+MAX_IMAGE_BYTES = 1_000_000
+
+
+class ChartError(ValueError):
+    """A chart helper was given data it cannot turn into a chart."""
+
+
+def _plain(value):
+    """A numpy / pandas scalar as a plain Python value."""
+    return value.item() if hasattr(value, "item") else value
+
+
+def _number(value, title, where, allow_missing=False):
+    value = _plain(value)
+    if value is None or (isinstance(value, float) and value != value) or value is pd.NA or value is pd.NaT:
+        if allow_missing:
+            return None
+        raise ChartError(f'Chart "{title}": {where} is empty (NaN). Fill or drop missing values first.')
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ChartError(f'Chart "{title}": {where} is {value!r}, not a number.')
+    if value in (float("inf"), float("-inf")):
+        raise ChartError(f'Chart "{title}": {where} is infinite.')
+    return int(value) if float(value).is_integer() and abs(value) < 2 ** 53 else round(float(value), 4)
+
+
+def _numbers(values, title, where, allow_missing=False):
+    return [_number(v, title, f"{where} item {i + 1}", allow_missing) for i, v in enumerate(list(values))]
+
+
+def _labels(labels, title):
+    out = ["Missing" if _plain(label) is None or (isinstance(_plain(label), float) and _plain(label) != _plain(label)) else str(_plain(label)) for label in list(labels)]
+    if not out:
+        raise ChartError(f'Chart "{title}": there are no labels.')
+    if len(out) > MAX_LABELS:
+        raise ChartError(f'Chart "{title}": {len(out)} labels; the CRM draws up to {MAX_LABELS}. Keep the largest and join the rest as "Other".')
+    return out
+
+
+def _format(fmt, title, name="format"):
+    if fmt not in CHART_FORMATS:
+        raise ChartError(f'Chart "{title}": {name} must be one of {", ".join(CHART_FORMATS)}, not {fmt!r}.')
+    return fmt
+
+
+def _base(title, chart_type, *, format="number", x_label=None, y_label=None, width=None, subtitle=None):
+    if not isinstance(title, str) or not title.strip():
+        raise ChartError("Every chart needs a title.")
+    chart = {"title": title.strip(), "type": chart_type}
+    if format != "number":
+        chart["format"] = _format(format, title)
+    if x_label:
+        chart["x_label"] = str(x_label)
+    if y_label:
+        chart["y_label"] = str(y_label)
+    if width is not None:
+        if width != "full":
+            raise ChartError(f'Chart "{title}": width can only be "full".')
+        chart["width"] = "full"
+    if subtitle:
+        chart["subtitle"] = str(subtitle)
+    return chart
+
+
+def _category_chart_data(chart, labels, values, series, allow_missing):
+    title = chart["title"]
+    chart["labels"] = _labels(labels, title)
+    n = len(chart["labels"])
+    if (values is None) == (series is None):
+        raise ChartError(f'Chart "{title}": give either values or series, not both.' if values is not None else f'Chart "{title}": give values or series.')
+    if values is not None:
+        nums = _numbers(values, title, "values", allow_missing)
+        if len(nums) != n:
+            raise ChartError(f'Chart "{title}": {n} labels but {len(nums)} values.')
+        chart["values"] = nums
+        return chart
+    items = list(series.items()) if isinstance(series, dict) else [(s.get("name"), s.get("values")) for s in series]
+    if not items:
+        raise ChartError(f'Chart "{title}": series is empty.')
+    if len(items) > MAX_SERIES:
+        raise ChartError(f'Chart "{title}": {len(items)} series; the CRM draws up to {MAX_SERIES}.')
+    chart["series"] = []
+    for name, vals in items:
+        nums = _numbers(vals, title, f'series "{name}"', allow_missing)
+        if len(nums) != n:
+            raise ChartError(f'Chart "{title}": {n} labels but series "{name}" has {len(nums)} values.')
+        chart["series"].append({"name": str(name), "values": nums})
+    return chart
+
+
+def bar_chart(title, labels, values=None, *, series=None, stacked=False, format="number", x_label=None, y_label=None, width=None, subtitle=None):
+    """Bars across, one per label. series={"Won": [...], "Lost": [...]} draws several; stacked=True stacks them."""
+    chart = _category_chart_data(_base(title, "bar", format=format, x_label=x_label, y_label=y_label, width=width, subtitle=subtitle), labels, values, series, False)
+    if stacked:
+        chart["stacked"] = True
+    return chart
+
+
+def column_chart(title, labels, values=None, *, series=None, stacked=False, format="number", x_label=None, y_label=None, width=None, subtitle=None):
+    """Bars up, one per label. Same options as bar_chart."""
+    chart = _category_chart_data(_base(title, "column", format=format, x_label=x_label, y_label=y_label, width=width, subtitle=subtitle), labels, values, series, False)
+    if stacked:
+        chart["stacked"] = True
+    return chart
+
+
+def line_chart(title, labels, values=None, *, series=None, format="number", x_label=None, y_label=None, width=None, subtitle=None):
+    """One or more lines over the labels (usually dates or months). A missing value leaves a gap."""
+    return _category_chart_data(_base(title, "line", format=format, x_label=x_label, y_label=y_label, width=width, subtitle=subtitle), labels, values, series, True)
+
+
+def area_chart(title, labels, values=None, *, series=None, stacked=False, format="number", x_label=None, y_label=None, width=None, subtitle=None):
+    """Like line_chart, with the area under each line filled."""
+    chart = _category_chart_data(_base(title, "area", format=format, x_label=x_label, y_label=y_label, width=width, subtitle=subtitle), labels, values, series, True)
+    if stacked:
+        chart["stacked"] = True
+    return chart
+
+
+def pie_chart(title, labels, values, *, donut=False, format="number", width=None, subtitle=None):
+    """Share of a whole. donut=True draws a ring with the total in the middle. Over 8 slices, the CRM joins the rest as Other."""
+    chart = _category_chart_data(_base(title, "donut" if donut else "pie", format=format, width=width, subtitle=subtitle), labels, values, None, False)
+    if any(v < 0 for v in chart["values"]):
+        raise ChartError(f'Chart "{title}": a pie cannot show negative values.')
+    if sum(chart["values"]) <= 0:
+        raise ChartError(f'Chart "{title}": the values add up to nothing.')
+    return chart
+
+
+def _column_of(df, name, title):
+    found = _find_column(df, name) if isinstance(name, str) else None
+    if found is None:
+        raise ChartError(f'Chart "{title}": the dataset has no column {name!r}.')
+    return found
+
+
+def scatter_chart(title, df, x, y, *, label=None, group=None, x_format="number", y_format="number", x_label=None, y_label=None, width=None, subtitle=None):
+    """One point per row: column x across, column y up. label names each point; group colours them. Rows with an empty x or y are skipped."""
+    chart = _base(title, "scatter", x_label=x_label or x, y_label=y_label or y, width=width, subtitle=subtitle)
+    xc, yc = _column_of(df, x, title), _column_of(df, y, title)
+    lc = _column_of(df, label, title) if label else None
+    gc = _column_of(df, group, title) if group else None
+    for col in (xc, yc):
+        if not pd.api.types.is_numeric_dtype(df[col]):
+            raise ChartError(f'Chart "{title}": column {col!r} is not numeric.')
+    rows = df.dropna(subset=[xc, yc])
+    if rows.empty:
+        raise ChartError(f'Chart "{title}": no rows have both {xc} and {yc}.')
+    if len(rows) > MAX_POINTS:
+        raise ChartError(f'Chart "{title}": {len(rows)} points; the CRM draws up to {MAX_POINTS}. Sample the rows first, for example df.sample({MAX_POINTS}).')
+    if gc is not None and rows[gc].nunique(dropna=False) > MAX_SERIES:
+        raise ChartError(f'Chart "{title}": {rows[gc].nunique(dropna=False)} groups; the CRM colours up to {MAX_SERIES}.')
+    points = []
+    for _, row in rows.iterrows():
+        point = {"x": _number(row[xc], title, "x"), "y": _number(row[yc], title, "y")}
+        if lc is not None and pd.notna(row[lc]):
+            point["label"] = str(_plain(row[lc]))
+        if gc is not None:
+            point["group"] = "Missing" if pd.isna(row[gc]) else str(_plain(row[gc]))
+        points.append(point)
+    chart["points"] = points
+    if x_format != "number":
+        chart["x_format"] = _format(x_format, title, "x_format")
+    if y_format != "number":
+        chart["y_format"] = _format(y_format, title, "y_format")
+    return chart
+
+
+def histogram_chart(title, values, bins=10, *, format="number", x_label=None, y_label=None, width=None, subtitle=None):
+    """How many values fall in each range. bins is a count or a list of edges. Empty values are skipped."""
+    import numpy as np
+
+    chart = _base(title, "histogram", format=format, x_label=x_label, y_label=y_label, width=width, subtitle=subtitle)
+    data = pd.Series(values).dropna()
+    if data.empty:
+        raise ChartError(f'Chart "{title}": there are no values.')
+    if not pd.api.types.is_numeric_dtype(data):
+        raise ChartError(f'Chart "{title}": the values are not numeric.')
+    if isinstance(bins, int) and not 1 <= bins <= MAX_LABELS:
+        raise ChartError(f'Chart "{title}": bins must be between 1 and {MAX_LABELS}.')
+    counts, edges = np.histogram(data.astype(float), bins=bins)
+    if len(counts) > MAX_LABELS:
+        raise ChartError(f'Chart "{title}": {len(counts)} bins; the CRM draws up to {MAX_LABELS}.')
+    chart["bins"] = _numbers(edges, title, "bins")
+    chart["values"] = [int(c) for c in counts]
+    return chart
+
+
+def _box(values, label, title):
+    data = pd.Series(values).dropna().astype(float)
+    if data.empty:
+        return None
+    q1, median, q3 = (float(data.quantile(q)) for q in (0.25, 0.5, 0.75))
+    low, high = q1 - 1.5 * (q3 - q1), q3 + 1.5 * (q3 - q1)
+    inside = data[(data >= low) & (data <= high)]
+    outliers = data[(data < low) | (data > high)].sort_values()
+    return {
+        "label": label,
+        "min": _number(inside.min(), title, "min"),
+        "q1": _number(q1, title, "q1"),
+        "median": _number(median, title, "median"),
+        "q3": _number(q3, title, "q3"),
+        "max": _number(inside.max(), title, "max"),
+        "outliers": _numbers(outliers.head(MAX_OUTLIERS), title, "outliers"),
+    }
+
+
+def box_chart(title, df, column, by=None, *, format="number", y_label=None, width=None, subtitle=None):
+    """Quartiles of one numeric column, per group of by (or one box for all rows). Whiskers reach the furthest values within 1.5 x IQR; the rest are outliers."""
+    chart = _base(title, "box", format=format, y_label=y_label, width=width, subtitle=subtitle)
+    col = _column_of(df, column, title)
+    if not pd.api.types.is_numeric_dtype(df[col]):
+        raise ChartError(f'Chart "{title}": column {col!r} is not numeric.')
+    if by is None:
+        groups = [(str(col), df[col])]
+    else:
+        bc = _column_of(df, by, title)
+        groups = [("Missing" if pd.isna(key) else str(_plain(key)), part[col]) for key, part in df.groupby(bc, dropna=False, sort=False)]
+    if len(groups) > MAX_LABELS:
+        raise ChartError(f'Chart "{title}": {len(groups)} groups; the CRM draws up to {MAX_LABELS}.')
+    chart["boxes"] = [b for b in (_box(values, label, title) for label, values in groups) if b]
+    if not chart["boxes"]:
+        raise ChartError(f'Chart "{title}": column {col!r} has no values.')
+    return chart
+
+
+def image_chart(title, figure, *, alt, format="png", note=None, width=None, subtitle=None):
+    """A picture made in Python (a matplotlib / seaborn figure, or image bytes). alt says in words what it shows. Up to 1 MB."""
+    import base64
+    import io
+
+    chart = _base(title, "image", width=width, subtitle=subtitle)
+    if format not in ("png", "svg", "jpeg"):
+        raise ChartError(f'Chart "{title}": format must be png, svg or jpeg.')
+    if not isinstance(alt, str) or not alt.strip():
+        raise ChartError(f'Chart "{title}": alt must say in words what the picture shows.')
+    if isinstance(figure, (bytes, bytearray)):
+        data = bytes(figure)
+    elif hasattr(figure, "savefig"):
+        buffer = io.BytesIO()
+        figure.savefig(buffer, format=format, bbox_inches="tight", dpi=144 if format != "svg" else None)
+        data = buffer.getvalue()
+    else:
+        raise ChartError(f'Chart "{title}": give a matplotlib figure or image bytes.')
+    if len(data) > MAX_IMAGE_BYTES:
+        raise ChartError(f'Chart "{title}": the picture is {len(data) // 1024} KB; keep it under {MAX_IMAGE_BYTES // 1000} KB (smaller figsize or dpi, or png).')
+    chart["image"] = {"format": format, "data": base64.b64encode(data).decode("ascii"), "alt": alt.strip()}
+    if note:
+        chart["note"] = str(note)
+    return chart
