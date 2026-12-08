@@ -103,6 +103,7 @@ jobs:
           DATASET_NAME: ${{ inputs.dataset_name }}
           DATASET_CATEGORY: ${{ inputs.dataset_category }}
           SAVE_PROCESSED_DATASET: ${{ inputs.save_processed_dataset }}
+          SOURCE_ARTIFACT_ID: ${{ inputs.source_artifact_id }}
         run: |
           set -euo pipefail
           OUTPUT_DIR="$RUNNER_TEMP/analysis-output"
@@ -121,6 +122,7 @@ jobs:
           python - "$RUNNER_TEMP/report.json" "$OUTPUT_DIR" "$ARTIFACT_DIR" "$DATASET_NAME" "$DATASET_CATEGORY" "$SAVE_PROCESSED_DATASET" <<'PY'
           import csv
           import json
+          import os
           import shutil
           import sys
           from datetime import datetime, timezone
@@ -161,8 +163,10 @@ jobs:
                   "created_at": datetime.now(timezone.utc).isoformat(),
               }
               Path(artifact_dir, "dataset-metadata.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
-          else:
+          elif os.environ.get("SOURCE_ARTIFACT_ID"):
               report["logs"].append("Reused the selected saved processed dataset; no new dataset artifact was created.")
+          else:
+              report["logs"].append("The cleaned dataset was not kept, as asked.")
 
           Path(report_path).write_text(json.dumps(report), encoding="utf-8")
           PY
@@ -212,7 +216,7 @@ jobs:
             printf '%s' '{"error":"Analysis script failed. Check the workflow run for details."}' > "$RUNNER_TEMP/result.json"
           elif [ "$SAVE_PROCESSED_DATASET" = "true" ] && { [ -z "$ARTIFACT_ID" ] || [ "$PRUNE_STATUS" != "success" ]; }; then
             printf '%s' '{"error":"Processed dataset artifact could not be saved and retained."}' > "$RUNNER_TEMP/result.json"
-          elif [ -z "$ARTIFACT_ID" ]; then
+          elif [ -n "$SOURCE_ARTIFACT_ID" ] && [ -z "$ARTIFACT_ID" ]; then
             printf '%s' '{"error":"The selected saved dataset could not be identified for this rerun."}' > "$RUNNER_TEMP/result.json"
           else
             python - "$RUNNER_TEMP/report.json" "$RUNNER_TEMP/result.json" "$ARTIFACT_ID" <<'PY'
@@ -224,13 +228,14 @@ jobs:
           report.pop("processed_dataset", None)
           report.pop("processed_dataset_info", None)
           report.pop("artifacts", None)
-          Path(sys.argv[2]).write_text(json.dumps({"report": report, "artifact_id": int(sys.argv[3])}), encoding="utf-8")
+          artifact_id = int(sys.argv[3]) if sys.argv[3] else None  # None: the person chose not to keep the cleaned dataset
+          Path(sys.argv[2]).write_text(json.dumps({"report": report, "artifact_id": artifact_id}), encoding="utf-8")
           PY
           fi
           curl --fail --silent --show-error --request POST -H "Authorization: Bearer $WORKFLOW_SECRET" -H "Content-Type: application/json" --data-binary "@$RUNNER_TEMP/result.json" "$API_BASE_URL/api/analysis/jobs/$JOB_ID/result" --output /dev/null
           if [ "$ANALYSIS_STATUS" != "0" ]; then exit "$ANALYSIS_STATUS"; fi
           if [ "$SAVE_PROCESSED_DATASET" = "true" ] && { [ -z "$ARTIFACT_ID" ] || [ "$PRUNE_STATUS" != "success" ]; }; then exit 1; fi
-          if [ -z "$ARTIFACT_ID" ]; then exit 1; fi
+          if [ -n "$SOURCE_ARTIFACT_ID" ] && [ -z "$ARTIFACT_ID" ]; then exit 1; fi
       - name: Report workflow setup or download failure to CRM API
         if: failure() && steps.return_result.outcome != 'success'
         env:
