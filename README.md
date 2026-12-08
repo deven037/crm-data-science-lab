@@ -39,7 +39,7 @@ Each item of `charts` in the printed report is drawn by the CRM's Data Studio in
 | `scatter_chart(title, df, x, y, label=None, group=None)` | one point per row, up to 2,000 |
 | `histogram_chart(title, values, bins=10)` | counts per range |
 | `box_chart(title, df, column, by=None)` | quartiles per group, outliers beyond 1.5 × IQR |
-| `image_chart(title, figure, alt=...)` | a matplotlib / seaborn figure as a picture, up to 1 MB (add `matplotlib` to requirements.txt to use it) |
+| `image_chart(title, figure, alt=...)` | a matplotlib / seaborn figure as a picture, up to 1 MB |
 
 Common options: `format="money"` (₹ with lakh / crore) or `"percent"`, `x_label`, `y_label`, `width="full"` and `subtitle`. Bad input (lengths that don't match, NaN, too many labels) raises `ChartError` with a message naming the chart. The CRM's Data Studio has a **Chart contract** page listing every field.
 
